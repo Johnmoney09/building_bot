@@ -3,6 +3,7 @@ import sqlite3
 from datetime import date, datetime, timedelta
 
 import httpx
+import psycopg
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
@@ -10,14 +11,63 @@ from pydantic import BaseModel
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
 ADMIN_PANEL_PASSWORD = os.getenv("ADMIN_PANEL_PASSWORD", "06071216").strip()
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB_PATH = os.getenv("DB_PATH", "building.db")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 
 app = FastAPI(title="Nib Building Manager")
 
+USE_PG = bool(DATABASE_URL)
+
+
+def _pg_conn():
+    return psycopg.connect(DATABASE_URL)
+
+
+def _sqlite_conn():
+    return sqlite3.connect(DB_PATH)
+
 
 def init_db() -> None:
-    conn = sqlite3.connect(DB_PATH)
+    if USE_PG:
+        with _pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS tenants (
+                        id SERIAL PRIMARY KEY,
+                        full_name TEXT NOT NULL,
+                        phone TEXT NOT NULL,
+                        floor TEXT NOT NULL,
+                        room TEXT NOT NULL,
+                        area_sqm DOUBLE PRECISION NOT NULL,
+                        rate_per_sqm DOUBLE PRECISION NOT NULL,
+                        work_purpose TEXT NOT NULL,
+                        contract_start TEXT NOT NULL,
+                        contract_end TEXT NOT NULL,
+                        paid_until TEXT NOT NULL,
+                        electricity_due DOUBLE PRECISION NOT NULL DEFAULT 0,
+                        water_due DOUBLE PRECISION NOT NULL DEFAULT 0,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS payments (
+                        id SERIAL PRIMARY KEY,
+                        tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+                        category TEXT NOT NULL,
+                        paid_until TEXT NOT NULL,
+                        amount_paid DOUBLE PRECISION NOT NULL,
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+            conn.commit()
+        return
+
+    conn = _sqlite_conn()
     cur = conn.cursor()
     cur.execute(
         """
@@ -81,13 +131,23 @@ def months_overdue(paid_until_d: date, today_d: date) -> int:
     return max(1, months)
 
 
-def compute_tenant_rows() -> list[dict]:
-    today = date.today()
-    conn = sqlite3.connect(DB_PATH)
+def fetch_all_tenants_raw() -> list[tuple]:
+    if USE_PG:
+        with _pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM tenants ORDER BY floor, room, id")
+                return cur.fetchall()
+    conn = _sqlite_conn()
     cur = conn.cursor()
     cur.execute("SELECT * FROM tenants ORDER BY floor, room, id")
     rows = cur.fetchall()
     conn.close()
+    return rows
+
+
+def compute_tenant_rows() -> list[dict]:
+    today = date.today()
+    rows = fetch_all_tenants_raw()
 
     out = []
     for r in rows:
@@ -194,8 +254,33 @@ def api_create_tenant(payload: TenantCreate, x_admin_password: str = Header(defa
     parse_iso_date(payload.contract_end)
     paid_d = parse_iso_date(payload.paid_until)
     now_s = datetime.utcnow().isoformat()
+    vals = (
+        payload.full_name.strip(), payload.phone.strip(), payload.floor.strip(),
+        payload.room.strip(), float(payload.area_sqm), float(payload.rate_per_sqm),
+        payload.work_purpose.strip(), payload.contract_start.strip(),
+        payload.contract_end.strip(), paid_d.isoformat(),
+        float(payload.electricity_due), float(payload.water_due), now_s,
+    )
 
-    conn = sqlite3.connect(DB_PATH)
+    if USE_PG:
+        with _pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO tenants (
+                        full_name, phone, floor, room, area_sqm, rate_per_sqm,
+                        work_purpose, contract_start, contract_end, paid_until,
+                        electricity_due, water_due, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id
+                    """,
+                    vals,
+                )
+                tid = cur.fetchone()[0]
+            conn.commit()
+        return {"id": tid, "ok": True}
+
+    conn = _sqlite_conn()
     cur = conn.cursor()
     cur.execute(
         """
@@ -205,13 +290,7 @@ def api_create_tenant(payload: TenantCreate, x_admin_password: str = Header(defa
             electricity_due, water_due, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (
-            payload.full_name.strip(), payload.phone.strip(), payload.floor.strip(),
-            payload.room.strip(), float(payload.area_sqm), float(payload.rate_per_sqm),
-            payload.work_purpose.strip(), payload.contract_start.strip(),
-            payload.contract_end.strip(), paid_d.isoformat(),
-            float(payload.electricity_due), float(payload.water_due), now_s,
-        ),
+        vals,
     )
     conn.commit()
     tid = cur.lastrowid
@@ -226,8 +305,34 @@ def api_update_tenant(tid: int, payload: TenantEdit, x_admin_password: str = Hea
     parse_iso_date(payload.contract_end)
     paid_d = parse_iso_date(payload.paid_until)
     now_s = datetime.utcnow().isoformat()
+    vals = (
+        payload.full_name.strip(), payload.phone.strip(), payload.floor.strip(),
+        payload.room.strip(), float(payload.area_sqm), float(payload.rate_per_sqm),
+        payload.work_purpose.strip(), payload.contract_start.strip(),
+        payload.contract_end.strip(), paid_d.isoformat(),
+        float(payload.electricity_due), float(payload.water_due), now_s, tid,
+    )
 
-    conn = sqlite3.connect(DB_PATH)
+    if USE_PG:
+        with _pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE tenants SET
+                        full_name=%s, phone=%s, floor=%s, room=%s, area_sqm=%s, rate_per_sqm=%s,
+                        work_purpose=%s, contract_start=%s, contract_end=%s, paid_until=%s,
+                        electricity_due=%s, water_due=%s, updated_at=%s
+                    WHERE id=%s
+                    """,
+                    vals,
+                )
+                changed = cur.rowcount
+            conn.commit()
+        if not changed:
+            raise HTTPException(status_code=404, detail="Tenant not found")
+        return {"ok": True}
+
+    conn = _sqlite_conn()
     cur = conn.cursor()
     cur.execute(
         """
@@ -237,13 +342,7 @@ def api_update_tenant(tid: int, payload: TenantEdit, x_admin_password: str = Hea
             electricity_due=?, water_due=?, updated_at=?
         WHERE id=?
         """,
-        (
-            payload.full_name.strip(), payload.phone.strip(), payload.floor.strip(),
-            payload.room.strip(), float(payload.area_sqm), float(payload.rate_per_sqm),
-            payload.work_purpose.strip(), payload.contract_start.strip(),
-            payload.contract_end.strip(), paid_d.isoformat(),
-            float(payload.electricity_due), float(payload.water_due), now_s, tid,
-        ),
+        vals,
     )
     conn.commit()
     changed = cur.rowcount
@@ -256,7 +355,18 @@ def api_update_tenant(tid: int, payload: TenantEdit, x_admin_password: str = Hea
 @app.delete("/api/tenants/{tid}")
 def api_delete_tenant(tid: int, x_admin_password: str = Header(default="")):
     verify_password(x_admin_password)
-    conn = sqlite3.connect(DB_PATH)
+    if USE_PG:
+        with _pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM payments WHERE tenant_id = %s", (tid,))
+                cur.execute("DELETE FROM tenants WHERE id = %s", (tid,))
+                changed = cur.rowcount
+            conn.commit()
+        if not changed:
+            raise HTTPException(status_code=404, detail="Tenant not found")
+        return {"ok": True}
+
+    conn = _sqlite_conn()
     cur = conn.cursor()
     cur.execute("DELETE FROM payments WHERE tenant_id = ?", (tid,))
     cur.execute("DELETE FROM tenants WHERE id = ?", (tid,))
@@ -268,6 +378,40 @@ def api_delete_tenant(tid: int, x_admin_password: str = Header(default="")):
     return {"ok": True}
 
 
+def record_payment_db(tenant_id: int, cat: str, paid_until: str, amount_paid: float) -> None:
+    now_s = datetime.utcnow().isoformat()
+    if USE_PG:
+        with _pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO payments (tenant_id, category, paid_until, amount_paid, created_at) VALUES (%s, %s, %s, %s, %s)",
+                    (tenant_id, cat, paid_until, amount_paid, now_s),
+                )
+                if cat == "RENT":
+                    cur.execute("UPDATE tenants SET paid_until = %s, updated_at = %s WHERE id = %s", (paid_until, now_s, tenant_id))
+                elif cat == "ELECTRIC":
+                    cur.execute("UPDATE tenants SET electricity_due = GREATEST(0, electricity_due - %s), updated_at = %s WHERE id = %s", (amount_paid, now_s, tenant_id))
+                elif cat == "WATER":
+                    cur.execute("UPDATE tenants SET water_due = GREATEST(0, water_due - %s), updated_at = %s WHERE id = %s", (amount_paid, now_s, tenant_id))
+            conn.commit()
+        return
+
+    conn = _sqlite_conn()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO payments (tenant_id, category, paid_until, amount_paid, created_at) VALUES (?, ?, ?, ?, ?)",
+        (tenant_id, cat, paid_until, amount_paid, now_s),
+    )
+    if cat == "RENT":
+        cur.execute("UPDATE tenants SET paid_until = ?, updated_at = ? WHERE id = ?", (paid_until, now_s, tenant_id))
+    elif cat == "ELECTRIC":
+        cur.execute("UPDATE tenants SET electricity_due = MAX(0, electricity_due - ?), updated_at = ? WHERE id = ?", (amount_paid, now_s, tenant_id))
+    elif cat == "WATER":
+        cur.execute("UPDATE tenants SET water_due = MAX(0, water_due - ?), updated_at = ? WHERE id = ?", (amount_paid, now_s, tenant_id))
+    conn.commit()
+    conn.close()
+
+
 @app.post("/api/payments")
 def api_record_payment(payload: PaymentLog, x_admin_password: str = Header(default="")):
     verify_password(x_admin_password)
@@ -275,31 +419,7 @@ def api_record_payment(payload: PaymentLog, x_admin_password: str = Header(defau
     if cat not in {"RENT", "ELECTRIC", "WATER"}:
         raise HTTPException(status_code=400, detail="Category must be RENT, ELECTRIC, or WATER")
     paid_d = parse_iso_date(payload.paid_until)
-    now_s = datetime.utcnow().isoformat()
-
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute(
-        "INSERT INTO payments (tenant_id, category, paid_until, amount_paid, created_at) VALUES (?, ?, ?, ?, ?)",
-        (payload.tenant_id, cat, paid_d.isoformat(), float(payload.amount_paid), now_s),
-    )
-    if cat == "RENT":
-        cur.execute(
-            "UPDATE tenants SET paid_until = ?, updated_at = ? WHERE id = ?",
-            (paid_d.isoformat(), now_s, payload.tenant_id),
-        )
-    elif cat == "ELECTRIC":
-        cur.execute(
-            "UPDATE tenants SET electricity_due = MAX(0, electricity_due - ?), updated_at = ? WHERE id = ?",
-            (float(payload.amount_paid), now_s, payload.tenant_id),
-        )
-    elif cat == "WATER":
-        cur.execute(
-            "UPDATE tenants SET water_due = MAX(0, water_due - ?), updated_at = ? WHERE id = ?",
-            (float(payload.amount_paid), now_s, payload.tenant_id),
-        )
-    conn.commit()
-    conn.close()
+    record_payment_db(payload.tenant_id, cat, paid_d.isoformat(), float(payload.amount_paid))
     return {"ok": True}
 
 
@@ -374,21 +494,7 @@ async def telegram_webhook(request: Request):
         cat = parts[2].upper()
         paid_until = parse_iso_date(parts[3]).isoformat()
         amount = float(parts[4])
-        now_s = datetime.utcnow().isoformat()
-        conn = sqlite3.connect(DB_PATH)
-        cur = conn.cursor()
-        cur.execute(
-            "INSERT INTO payments (tenant_id, category, paid_until, amount_paid, created_at) VALUES (?, ?, ?, ?, ?)",
-            (tid, cat, paid_until, amount, now_s),
-        )
-        if cat == "RENT":
-            cur.execute("UPDATE tenants SET paid_until = ?, updated_at = ? WHERE id = ?", (paid_until, now_s, tid))
-        elif cat == "ELECTRIC":
-            cur.execute("UPDATE tenants SET electricity_due = MAX(0, electricity_due - ?), updated_at = ? WHERE id = ?", (amount, now_s, tid))
-        elif cat == "WATER":
-            cur.execute("UPDATE tenants SET water_due = MAX(0, water_due - ?), updated_at = ? WHERE id = ?", (amount, now_s, tid))
-        conn.commit()
-        conn.close()
+        record_payment_db(tid, cat, paid_until, amount)
         await send_tg_message(chat_id, f"✅ #{tid} ({cat}) ክፍያ ተመዝግቧል።")
     return {"ok": True}
 
