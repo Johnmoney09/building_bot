@@ -1,4 +1,3 @@
-import json
 import os
 import sqlite3
 from datetime import date, datetime, timedelta
@@ -65,6 +64,14 @@ def verify_password(x_admin_password: str) -> None:
         raise HTTPException(status_code=403, detail="Invalid Admin password")
 
 
+def parse_iso_date(raw: str) -> date:
+    s = (raw or "").strip()
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid date '{raw}'. Use YYYY-MM-DD.") from exc
+
+
 def months_overdue(paid_until_d: date, today_d: date) -> int:
     if today_d <= paid_until_d:
         return 0
@@ -88,9 +95,17 @@ def compute_tenant_rows() -> list[dict]:
             tid, name, phone, floor, room, area, rate,
             work, c_start, c_end, paid_s, elec, water, updated_at
         ) = r
-        paid_d = datetime.strptime(paid_s, "%Y-%m-%d").date()
+        try:
+            paid_d = datetime.strptime(str(paid_s).strip(), "%Y-%m-%d").date()
+        except ValueError:
+            paid_d = today
+
         rem = (paid_d - today).days
-        monthly_rent = area * rate
+        area_f = float(area or 0)
+        rate_f = float(rate or 0)
+        elec_f = float(elec or 0)
+        water_f = float(water or 0)
+        monthly_rent = area_f * rate_f
 
         if rem < 0:
             status = "overdue"
@@ -108,15 +123,15 @@ def compute_tenant_rows() -> list[dict]:
             ov_months = 0
             rent_due = 0.0
 
-        total_due = rent_due + elec + water
+        total_due = rent_due + elec_f + water_f
         out.append({
             "id": tid,
             "full_name": name,
             "phone": phone,
             "floor": floor,
             "room": room,
-            "area_sqm": area,
-            "rate_per_sqm": rate,
+            "area_sqm": area_f,
+            "rate_per_sqm": rate_f,
             "monthly_rent": monthly_rent,
             "work_purpose": work,
             "contract_start": c_start,
@@ -127,8 +142,8 @@ def compute_tenant_rows() -> list[dict]:
             "overdue_from": overdue_from,
             "overdue_months": ov_months,
             "rent_due": rent_due,
-            "electricity_due": elec,
-            "water_due": water,
+            "electricity_due": elec_f,
+            "water_due": water_f,
             "total_due": total_due,
             "updated_at": updated_at,
         })
@@ -150,19 +165,8 @@ class TenantCreate(BaseModel):
     water_due: float = 0.0
 
 
-class TenantEdit(BaseModel):
-    full_name: str
-    phone: str
-    floor: str
-    room: str
-    area_sqm: float
-    rate_per_sqm: float
-    work_purpose: str
-    contract_start: str
-    contract_end: str
-    paid_until: str
-    electricity_due: float
-    water_due: float
+class TenantEdit(TenantCreate):
+    pass
 
 
 class PaymentLog(BaseModel):
@@ -186,7 +190,11 @@ def api_tenants():
 @app.post("/api/tenants")
 def api_create_tenant(payload: TenantCreate, x_admin_password: str = Header(default="")):
     verify_password(x_admin_password)
+    parse_iso_date(payload.contract_start)
+    parse_iso_date(payload.contract_end)
+    paid_d = parse_iso_date(payload.paid_until)
     now_s = datetime.utcnow().isoformat()
+
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
@@ -199,10 +207,10 @@ def api_create_tenant(payload: TenantCreate, x_admin_password: str = Header(defa
         """,
         (
             payload.full_name.strip(), payload.phone.strip(), payload.floor.strip(),
-            payload.room.strip(), payload.area_sqm, payload.rate_per_sqm,
+            payload.room.strip(), float(payload.area_sqm), float(payload.rate_per_sqm),
             payload.work_purpose.strip(), payload.contract_start.strip(),
-            payload.contract_end.strip(), payload.paid_until.strip(),
-            payload.electricity_due, payload.water_due, now_s,
+            payload.contract_end.strip(), paid_d.isoformat(),
+            float(payload.electricity_due), float(payload.water_due), now_s,
         ),
     )
     conn.commit()
@@ -214,7 +222,11 @@ def api_create_tenant(payload: TenantCreate, x_admin_password: str = Header(defa
 @app.put("/api/tenants/{tid}")
 def api_update_tenant(tid: int, payload: TenantEdit, x_admin_password: str = Header(default="")):
     verify_password(x_admin_password)
+    parse_iso_date(payload.contract_start)
+    parse_iso_date(payload.contract_end)
+    paid_d = parse_iso_date(payload.paid_until)
     now_s = datetime.utcnow().isoformat()
+
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
@@ -227,10 +239,10 @@ def api_update_tenant(tid: int, payload: TenantEdit, x_admin_password: str = Hea
         """,
         (
             payload.full_name.strip(), payload.phone.strip(), payload.floor.strip(),
-            payload.room.strip(), payload.area_sqm, payload.rate_per_sqm,
+            payload.room.strip(), float(payload.area_sqm), float(payload.rate_per_sqm),
             payload.work_purpose.strip(), payload.contract_start.strip(),
-            payload.contract_end.strip(), payload.paid_until.strip(),
-            payload.electricity_due, payload.water_due, now_s, tid,
+            payload.contract_end.strip(), paid_d.isoformat(),
+            float(payload.electricity_due), float(payload.water_due), now_s, tid,
         ),
     )
     conn.commit()
@@ -262,28 +274,29 @@ def api_record_payment(payload: PaymentLog, x_admin_password: str = Header(defau
     cat = payload.category.upper().strip()
     if cat not in {"RENT", "ELECTRIC", "WATER"}:
         raise HTTPException(status_code=400, detail="Category must be RENT, ELECTRIC, or WATER")
-
+    paid_d = parse_iso_date(payload.paid_until)
     now_s = datetime.utcnow().isoformat()
+
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
         "INSERT INTO payments (tenant_id, category, paid_until, amount_paid, created_at) VALUES (?, ?, ?, ?, ?)",
-        (payload.tenant_id, cat, payload.paid_until.strip(), payload.amount_paid, now_s),
+        (payload.tenant_id, cat, paid_d.isoformat(), float(payload.amount_paid), now_s),
     )
     if cat == "RENT":
         cur.execute(
             "UPDATE tenants SET paid_until = ?, updated_at = ? WHERE id = ?",
-            (payload.paid_until.strip(), now_s, payload.tenant_id),
+            (paid_d.isoformat(), now_s, payload.tenant_id),
         )
     elif cat == "ELECTRIC":
         cur.execute(
             "UPDATE tenants SET electricity_due = MAX(0, electricity_due - ?), updated_at = ? WHERE id = ?",
-            (payload.amount_paid, now_s, payload.tenant_id),
+            (float(payload.amount_paid), now_s, payload.tenant_id),
         )
     elif cat == "WATER":
         cur.execute(
             "UPDATE tenants SET water_due = MAX(0, water_due - ?), updated_at = ? WHERE id = ?",
-            (payload.amount_paid, now_s, payload.tenant_id),
+            (float(payload.amount_paid), now_s, payload.tenant_id),
         )
     conn.commit()
     conn.close()
@@ -359,7 +372,7 @@ async def telegram_webhook(request: Request):
             return {"ok": True}
         tid = int(parts[1])
         cat = parts[2].upper()
-        paid_until = parts[3]
+        paid_until = parse_iso_date(parts[3]).isoformat()
         amount = float(parts[4])
         now_s = datetime.utcnow().isoformat()
         conn = sqlite3.connect(DB_PATH)
@@ -392,48 +405,29 @@ def index():
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     :root { --bg:#0d1021; --card:#171b33; --accent:#6d5dfc; --text:#f8fafc; --muted:#94a3b8; }
-    body { margin:0; font-family:system-ui,sans-serif; background:var(--bg); color:var(--text); padding:14px; }
-    .topbar { display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; position:relative; }
+    body { margin:0; font-family:system-ui,sans-serif; background:var(--bg); color:var(--text); padding:12px; }
+    .topbar { display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; position:relative; }
     .menu-btn { background:#242a4d; color:#fff; border:none; border-radius:10px; padding:8px 12px; font-size:18px; cursor:pointer; }
     .dropdown { display:none; position:absolute; right:0; top:44px; background:#1f2547; border:1px solid #3b4478; border-radius:12px; padding:6px; z-index:20; min-width:190px; }
     .dropdown button { width:100%; text-align:left; background:none; color:#fff; border:none; padding:10px; border-radius:8px; cursor:pointer; }
     .dropdown button:hover { background:#2c3463; }
-    .nav-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:14px; }
-    .nav-btn { background:linear-gradient(135deg,#3b82f6,#6d5dfc); color:#fff; border:none; border-radius:14px; padding:14px; font-weight:700; cursor:pointer; }
-    .panel { display:none; background:var(--card); border-radius:14px; padding:14px; margin-bottom:12px; }
+    .nav-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:12px; }
+    .nav-btn { background:linear-gradient(135deg,#3b82f6,#6d5dfc); color:#fff; border:none; border-radius:14px; padding:13px; font-weight:700; cursor:pointer; }
+    .panel { display:none; background:var(--card); border-radius:14px; padding:12px; margin-bottom:12px; }
     .panel.active { display:block; }
-    .card { background:#101428; border:1px solid #2b335c; border-radius:12px; padding:12px; margin-bottom:10px; }
-    .card.warning, .card.overdue { border-color:#ef4444; background:#2b1118; }
+    .table-wrap { overflow-x:auto; border-radius:10px; border:1px solid #2b335c; }
+    table { width:100%; border-collapse:collapse; font-size:12px; min-width:680px; }
+    th, td { padding:8px 10px; border-bottom:1px solid #242b4e; text-align:left; }
+    th { background:#101428; color:#cbd5e1; font-weight:700; }
+    tr.warning, tr.overdue { background:#35131b; }
     label { display:block; font-size:12px; color:var(--muted); margin-top:8px; }
-    input, select, button.submit, button.mini { width:100%; box-sizing:border-box; padding:10px; margin-top:6px; border-radius:10px; border:1px solid #3b4478; background:#0d1021; color:#fff; }
+    input, select, button.submit, button.mini { width:100%; box-sizing:border-box; padding:9px; margin-top:6px; border-radius:10px; border:1px solid #3b4478; background:#0d1021; color:#fff; }
     button.submit { background:var(--accent); border:none; font-weight:700; cursor:pointer; }
-    button.mini { width:auto; padding:7px 10px; font-size:12px; border:none; cursor:pointer; background:#2563eb; }
+    button.mini { width:auto; padding:5px 8px; font-size:11px; border:none; cursor:pointer; background:#2563eb; display:inline-block; margin-top:0; }
     .row2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
-    .actions { display:flex; gap:8px; margin-top:8px; }
     .red { color:#fca5a5; font-weight:700; }
     .green { color:#86efac; font-weight:700; }
     .pill { display:inline-block; padding:3px 8px; border-radius:999px; background:#242a4d; font-size:12px; }
-  .tenant-list { display: flex; flex-direction: column; gap: 6px; }
-  .list-item {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 10px;
-    padding: 10px 12px;
-    border-radius: 10px;
-    background: #101428;
-    border: 1px solid #2b335c;
-    font-size: 13px;
-  }
-  .list-item.warning, .list-item.overdue {
-    border-color: #ef4444;
-    background: #2b1118;
-  }
-  .list-main { min-width: 0; }
-  .list-title { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .list-sub { color: #94a3b8; font-size: 12px; margin-top: 2px; }
-  .list-right { text-align: right; white-space: nowrap; }
-  .list-actions { display: flex; gap: 6px; margin-top: 6px; justify-content: flex-end; }
   </style>
 </head>
 <body>
@@ -445,20 +439,38 @@ def index():
     <button class="menu-btn" onclick="toggleMenu()">⋮</button>
     <div id="menuBox" class="dropdown">
       <button onclick="openAdminPanel()">🛠️ Admin Panel</button>
-      <button onclick="openTab('info')">👥 Customers Information</button>
+      <button onclick="openTab('info')">👥 Customer Information</button>
       <button onclick="openTab('pay')">💳 Customer Payment</button>
       <button id="logoutBtn" style="display:none;color:#fca5a5;" onclick="logoutAdmin()">🔒 Lock Admin</button>
     </div>
   </div>
 
   <div class="nav-grid">
-    <button class="nav-btn" onclick="openTab('info')">Customers Information</button>
+    <button class="nav-btn" onclick="openTab('info')">Customer Information</button>
     <button class="nav-btn" onclick="openTab('pay')">Customer Payment</button>
   </div>
 
   <div id="tab-info" class="panel active">
-    <h3>Customers Information</h3>
-    <div id="infoList">በመጫን ላይ...</div>
+    <h3>Customer Information (Table List)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Name</th>
+            <th>Floor/Room</th>
+            <th>Area</th>
+            <th>Rate</th>
+            <th>Contract</th>
+            <th>Status / Paid Until</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="infoTableBody">
+          <tr><td colspan="8">በመጫን ላይ...</td></tr>
+        </tbody>
+      </table>
+    </div>
   </div>
 
   <div id="tab-pay" class="panel">
@@ -466,19 +478,44 @@ def index():
     <form id="payForm">
       <label>ተከራይ ምረጥ</label>
       <select id="payTenant" name="tenant_id" required></select>
-      <div id="payDueSummary" class="card" style="margin-top:10px;">ተከራይ ይምረጡ</div>
-      <label>ክፍያ አይነት</label>
-      <select name="category">
-        <option value="RENT">Rent (ኪራይ)</option>
-        <option value="ELECTRIC">Electric (መብራት)</option>
-        <option value="WATER">Water (ውሃ)</option>
-      </select>
-      <label>Paid Until (YYYY-MM-DD)</label>
-      <input name="paid_until" placeholder="YYYY-MM-DD" required />
+      <div class="row2">
+        <div>
+          <label>ክፍያ አይነት</label>
+          <select name="category">
+            <option value="RENT">Rent (ኪራይ)</option>
+            <option value="ELECTRIC">Electric (መብራት)</option>
+            <option value="WATER">Water (ውሃ)</option>
+          </select>
+        </div>
+        <div>
+          <label>Paid Until (YYYY-MM-DD)</label>
+          <input name="paid_until" placeholder="2026-12-31" required />
+        </div>
+      </div>
       <label>Amount Paid (ETB)</label>
       <input name="amount_paid" type="number" step="0.01" placeholder="0.00" required />
       <button class="submit" type="submit">ክፍያ መዝግብ</button>
     </form>
+
+    <h4 style="margin-top:16px;">Payment Summary Table</h4>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Customer</th>
+            <th>Floor/Room</th>
+            <th>Rent Due</th>
+            <th>Electric</th>
+            <th>Water</th>
+            <th>Total Due</th>
+            <th>Paid Until</th>
+          </tr>
+        </thead>
+        <tbody id="payTableBody">
+          <tr><td colspan="7">በመጫን ላይ...</td></tr>
+        </tbody>
+      </table>
+    </div>
   </div>
 
   <div id="tab-admin" class="panel">
@@ -490,8 +527,8 @@ def index():
       <label>Phone</label>
       <input name="phone" id="fPhone" required />
       <div class="row2">
-        <div><label>Floor</label><input name="floor" id="fFloor" required /></div>
-        <div><label>Room</label><input name="room" id="fRoom" required /></div>
+        <div><label>Floor</label><input name="floor" id="fFloor" placeholder="GF" required /></div>
+        <div><label>Room</label><input name="room" id="fRoom" placeholder="1" required /></div>
       </div>
       <div class="row2">
         <div><label>Area (m²)</label><input name="area_sqm" id="fArea" type="number" step="0.01" required /></div>
@@ -500,11 +537,11 @@ def index():
       <label>Work / Service</label>
       <input name="work_purpose" id="fWork" required />
       <div class="row2">
-        <div><label>Contract Start</label><input name="contract_start" id="fStart" placeholder="YYYY-MM-DD" required /></div>
-        <div><label>Contract End</label><input name="contract_end" id="fEnd" placeholder="YYYY-MM-DD" required /></div>
+        <div><label>Contract Start (YYYY-MM-DD)</label><input name="contract_start" id="fStart" placeholder="2026-01-01" required /></div>
+        <div><label>Contract End (YYYY-MM-DD)</label><input name="contract_end" id="fEnd" placeholder="2026-12-31" required /></div>
       </div>
-      <label>Paid Until</label>
-      <input name="paid_until" id="fPaidUntil" placeholder="YYYY-MM-DD" required />
+      <label>Paid Until (YYYY-MM-DD)</label>
+      <input name="paid_until" id="fPaidUntil" placeholder="2026-12-31" required />
       <div class="row2">
         <div><label>Electric Due</label><input name="electricity_due" id="fElec" type="number" step="0.01" value="0" /></div>
         <div><label>Water Due</label><input name="water_due" id="fWater" type="number" step="0.01" value="0" /></div>
@@ -530,7 +567,7 @@ def index():
     function updateRoleUI() {
       document.getElementById("roleBadge").textContent = isAdmin ? "Admin Unlocked" : "View Only";
       document.getElementById("logoutBtn").style.display = isAdmin ? "block" : "none";
-      renderTenants();
+      renderAllTables();
     }
 
     function toggleMenu() {
@@ -612,73 +649,77 @@ def index():
       if (!(await ensureAdminPassword())) return;
       if (!confirm(`ተከራይ #${id} ይሰረዝ?`)) return;
       const res = await fetch(`/api/tenants/${id}`, { method: "DELETE", headers: authHeaders() });
-      if (res.ok) {
-        await loadData();
-      } else {
-        alert("መሰረዝ አልተሳካም።");
+      if (!res.ok) {
+        alert(`መሰረዝ አልተሳካም (${res.status}): ${await res.text()}`);
+        return;
       }
+      await loadData();
     }
 
-    function renderPaySummary() {
-      const tid = parseInt(document.getElementById("payTenant").value || "0", 10);
-      const t = tenantsCache.find(x => x.id === tid);
-      const box = document.getElementById("payDueSummary");
-      if (!t) { box.textContent = "ተከራይ ይምረጡ"; return; }
-      box.innerHTML = `
-        <b>${t.full_name}</b> (${t.floor}/${t.room})<br/>
-        Rent Due: <span class="red">${t.rent_due.toFixed(2)} ETB</span> |
-        Electric: <span class="red">${t.electricity_due.toFixed(2)} ETB</span> |
-        Water: <span class="red">${t.water_due.toFixed(2)} ETB</span><br/>
-        Total Due: <b>${t.total_due.toFixed(2)} ETB</b> (Paid until: ${t.paid_until})
-      `;
-    }
-
-    function renderTenants() {
+    function renderAllTables() {
       const sel = document.getElementById("payTenant");
       const prev = sel.value;
       sel.innerHTML = tenantsCache.map(t => `<option value="${t.id}">${t.full_name} (${t.floor}/${t.room})</option>`).join("");
       if (prev) sel.value = prev;
-      sel.onchange = renderPaySummary;
-      renderPaySummary();
 
-      const el = document.getElementById("infoList");
+      const infoBody = document.getElementById("infoTableBody");
+      const payBody = document.getElementById("payTableBody");
+
       if (!tenantsCache.length) {
-        el.innerHTML = "ምንም የተመዘገበ ተከራይ የለም።";
+        infoBody.innerHTML = `<tr><td colspan="8">ምንም የተመዘገበ ተከራይ የለም።</td></tr>`;
+        payBody.innerHTML = `<tr><td colspan="7">ምንም የክፍያ መረጃ የለም።</td></tr>`;
         return;
       }
 
-      el.innerHTML = tenantsCache.map(t => {
-        const cls = (t.status === "warning" || t.status === "overdue") ? `card ${t.status}` : "card";
-        const daysTxt = t.status === "overdue"
-          ? `<span class="red">⚠️ ያለፈበት (ከ ${t.overdue_from} ጀምሮ)</span>`
+      infoBody.innerHTML = tenantsCache.map(t => {
+        const cls = (t.status === "warning" || t.status === "overdue") ? t.status : "";
+        const statusText = t.status === "overdue"
+          ? `<span class="red">⚠️ ከ ${t.overdue_from}</span>`
           : (t.status === "warning"
-            ? `<span class="red">🔴 ${t.remaining_days} ቀን ቀረው</span>`
-            : `<span class="green">${t.remaining_days} ቀን ቀረው</span>`);
-        const adminBtns = isAdmin ? `
-          <div class="actions">
-            <button class="mini" onclick="startEdit(${t.id})">✏️ Edit</button>
-            <button class="mini" style="background:#dc2626;" onclick="deleteTenant(${t.id})">🗑️ Delete</button>
-          </div>
-        ` : "";
+            ? `<span class="red">🔴 ${t.remaining_days}d (${t.paid_until})</span>`
+            : `<span class="green">${t.remaining_days}d (${t.paid_until})</span>`);
+        const actions = isAdmin
+          ? `<button class="mini" onclick="startEdit(${t.id})">Edit</button> <button class="mini" style="background:#dc2626;" onclick="deleteTenant(${t.id})">Del</button>`
+          : `<span style="color:#64748b;">Lock</span>`;
         return `
-          <div class="${cls}">
-            <b>#${t.id} ${t.full_name}</b> • 📞 ${t.phone}<br/>
-            Floor: ${t.floor} | Room: ${t.room} | Area: ${t.area_sqm} m² | Rate: ${t.rate_per_sqm}/m²<br/>
-            Work: ${t.work_purpose}<br/>
-            Contract: ${t.contract_start} → ${t.contract_end}<br/>
-            ${daysTxt} (Paid until: ${t.paid_until})<br/>
-            Rent: ${t.rent_due.toFixed(2)} | Elec: ${t.electricity_due.toFixed(2)} | Water: ${t.water_due.toFixed(2)} | <b>Total: ${t.total_due.toFixed(2)} ETB</b>
-            ${adminBtns}
-          </div>
+          <tr class="${cls}">
+            <td>${t.id}</td>
+            <td><b>${t.full_name}</b><br/><span style="color:#94a3b8;">${t.phone}</span></td>
+            <td>${t.floor}/${t.room}</td>
+            <td>${t.area_sqm} m²</td>
+            <td>${t.rate_per_sqm}</td>
+            <td>${t.contract_start} → ${t.contract_end}</td>
+            <td>${statusText}</td>
+            <td>${actions}</td>
+          </tr>
+        `;
+      }).join("");
+
+      payBody.innerHTML = tenantsCache.map(t => {
+        const cls = (t.status === "warning" || t.status === "overdue") ? t.status : "";
+        return `
+          <tr class="${cls}">
+            <td><b>${t.full_name}</b></td>
+            <td>${t.floor}/${t.room}</td>
+            <td>${t.rent_due.toFixed(2)}</td>
+            <td>${t.electricity_due.toFixed(2)}</td>
+            <td>${t.water_due.toFixed(2)}</td>
+            <td><b class="${t.total_due > 0 ? 'red' : 'green'}">${t.total_due.toFixed(2)}</b></td>
+            <td>${t.paid_until}</td>
+          </tr>
         `;
       }).join("");
     }
 
     async function loadData() {
       const res = await fetch("/api/tenants");
+      if (!res.ok) {
+        document.getElementById("infoTableBody").innerHTML = `<tr><td colspan="8">Load error (${res.status})</td></tr>`;
+        return;
+      }
       const data = await res.json();
       tenantsCache = data.tenants || [];
-      renderTenants();
+      renderAllTables();
     }
 
     document.getElementById("tenantForm").addEventListener("submit", async (e) => {
@@ -702,13 +743,13 @@ def index():
       const url = editId ? `/api/tenants/${editId}` : "/api/tenants";
       const method = editId ? "PUT" : "POST";
       const res = await fetch(url, { method, headers: authHeaders(), body: JSON.stringify(payload) });
-      if (res.ok) {
-        resetTenantForm();
-        await loadData();
-        openTab("info");
-      } else {
-        alert("ማስቀመጥ አልተሳካም።");
+      if (!res.ok) {
+        alert(`ማስቀመጥ አልተሳካም (${res.status}): ${await res.text()}`);
+        return;
       }
+      resetTenantForm();
+      await loadData();
+      openTab("info");
     });
 
     document.getElementById("payForm").addEventListener("submit", async (e) => {
@@ -722,13 +763,13 @@ def index():
         amount_paid: parseFloat(fd.get("amount_paid")),
       };
       const res = await fetch("/api/payments", { method: "POST", headers: authHeaders(), body: JSON.stringify(payload) });
-      if (res.ok) {
-        e.target.reset();
-        await loadData();
-        alert("ክፍያ ተመዝግቧል።");
-      } else {
-        alert("ክፍያ መመዝገብ አልተሳካም።");
+      if (!res.ok) {
+        alert(`ክፍያ መመዝገብ አልተሳካም (${res.status}): ${await res.text()}`);
+        return;
       }
+      e.target.reset();
+      await loadData();
+      alert("ክፍያ ተመዝግቧል።");
     });
 
     if (adminPassword) {
