@@ -1,20 +1,18 @@
-import hashlib
-import hmac
 import json
 import os
 import sqlite3
 from datetime import date, datetime, timedelta
-from urllib.parse import parse_qsl
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+ADMIN_PANEL_PASSWORD = os.getenv("ADMIN_PANEL_PASSWORD", "06071216").strip()
 DB_PATH = os.getenv("DB_PATH", "building.db")
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 
 app = FastAPI(title="Nib Building Manager")
 
@@ -62,30 +60,9 @@ def init_db() -> None:
 init_db()
 
 
-def verify_admin(init_data: str) -> int:
-    if os.getenv("DEV_BYPASS_AUTH") == "1":
-        first_admin = next(iter(ADMIN_IDS), 0)
-        if not first_admin:
-            raise HTTPException(status_code=403, detail="No ADMIN_IDS configured")
-        return first_admin
-
-    if not init_data:
-        raise HTTPException(status_code=401, detail="Open inside Telegram Mini App")
-
-    vals = dict(parse_qsl(init_data, keep_blank_values=True))
-    received_hash = vals.pop("hash", "")
-    data_check = "\n".join(f"{k}={v}" for k, v in sorted(vals.items()))
-    secret = hmac.new(b"WebAppData", BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
-    calc_hash = hmac.new(secret, data_check.encode("utf-8"), hashlib.sha256).hexdigest()
-
-    if not hmac.compare_digest(calc_hash, received_hash):
-        raise HTTPException(status_code=401, detail="Invalid Telegram signature")
-
-    user = json.loads(vals.get("user", "{}"))
-    uid = int(user.get("id", 0))
-    if uid not in ADMIN_IDS:
-        raise HTTPException(status_code=403, detail="Admin access only")
-    return uid
+def verify_password(x_admin_password: str) -> None:
+    if not x_admin_password or x_admin_password.strip() != ADMIN_PANEL_PASSWORD:
+        raise HTTPException(status_code=403, detail="Invalid Admin password")
 
 
 def months_overdue(paid_until_d: date, today_d: date) -> int:
@@ -133,13 +110,27 @@ def compute_tenant_rows() -> list[dict]:
 
         total_due = rent_due + elec + water
         out.append({
-            "id": tid, "full_name": name, "phone": phone, "floor": floor, "room": room,
-            "area_sqm": area, "rate_per_sqm": rate, "monthly_rent": monthly_rent,
-            "work_purpose": work, "contract_start": c_start, "contract_end": c_end,
-            "paid_until": paid_s, "remaining_days": rem, "status": status,
-            "overdue_from": overdue_from, "overdue_months": ov_months,
-            "rent_due": rent_due, "electricity_due": elec, "water_due": water,
-            "total_due": total_due, "updated_at": updated_at,
+            "id": tid,
+            "full_name": name,
+            "phone": phone,
+            "floor": floor,
+            "room": room,
+            "area_sqm": area,
+            "rate_per_sqm": rate,
+            "monthly_rent": monthly_rent,
+            "work_purpose": work,
+            "contract_start": c_start,
+            "contract_end": c_end,
+            "paid_until": paid_s,
+            "remaining_days": rem,
+            "status": status,
+            "overdue_from": overdue_from,
+            "overdue_months": ov_months,
+            "rent_due": rent_due,
+            "electricity_due": elec,
+            "water_due": water,
+            "total_due": total_due,
+            "updated_at": updated_at,
         })
     return out
 
@@ -159,6 +150,21 @@ class TenantCreate(BaseModel):
     water_due: float = 0.0
 
 
+class TenantEdit(BaseModel):
+    full_name: str
+    phone: str
+    floor: str
+    room: str
+    area_sqm: float
+    rate_per_sqm: float
+    work_purpose: str
+    contract_start: str
+    contract_end: str
+    paid_until: str
+    electricity_due: float
+    water_due: float
+
+
 class PaymentLog(BaseModel):
     tenant_id: int
     category: str
@@ -166,15 +172,20 @@ class PaymentLog(BaseModel):
     amount_paid: float
 
 
+@app.post("/api/auth/verify")
+def api_verify_admin(x_admin_password: str = Header(default="")):
+    verify_password(x_admin_password)
+    return {"ok": True}
+
+
 @app.get("/api/tenants")
-def api_tenants(x_telegram_init_data: str = Header(default="")):
-    verify_admin(x_telegram_init_data)
+def api_tenants():
     return {"today": date.today().isoformat(), "tenants": compute_tenant_rows()}
 
 
 @app.post("/api/tenants")
-def api_create_tenant(payload: TenantCreate, x_telegram_init_data: str = Header(default="")):
-    verify_admin(x_telegram_init_data)
+def api_create_tenant(payload: TenantCreate, x_admin_password: str = Header(default="")):
+    verify_password(x_admin_password)
     now_s = datetime.utcnow().isoformat()
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
@@ -200,9 +211,54 @@ def api_create_tenant(payload: TenantCreate, x_telegram_init_data: str = Header(
     return {"id": tid, "ok": True}
 
 
+@app.put("/api/tenants/{tid}")
+def api_update_tenant(tid: int, payload: TenantEdit, x_admin_password: str = Header(default="")):
+    verify_password(x_admin_password)
+    now_s = datetime.utcnow().isoformat()
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        UPDATE tenants SET
+            full_name=?, phone=?, floor=?, room=?, area_sqm=?, rate_per_sqm=?,
+            work_purpose=?, contract_start=?, contract_end=?, paid_until=?,
+            electricity_due=?, water_due=?, updated_at=?
+        WHERE id=?
+        """,
+        (
+            payload.full_name.strip(), payload.phone.strip(), payload.floor.strip(),
+            payload.room.strip(), payload.area_sqm, payload.rate_per_sqm,
+            payload.work_purpose.strip(), payload.contract_start.strip(),
+            payload.contract_end.strip(), payload.paid_until.strip(),
+            payload.electricity_due, payload.water_due, now_s, tid,
+        ),
+    )
+    conn.commit()
+    changed = cur.rowcount
+    conn.close()
+    if not changed:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    return {"ok": True}
+
+
+@app.delete("/api/tenants/{tid}")
+def api_delete_tenant(tid: int, x_admin_password: str = Header(default="")):
+    verify_password(x_admin_password)
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM payments WHERE tenant_id = ?", (tid,))
+    cur.execute("DELETE FROM tenants WHERE id = ?", (tid,))
+    conn.commit()
+    changed = cur.rowcount
+    conn.close()
+    if not changed:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    return {"ok": True}
+
+
 @app.post("/api/payments")
-def api_record_payment(payload: PaymentLog, x_telegram_init_data: str = Header(default="")):
-    verify_admin(x_telegram_init_data)
+def api_record_payment(payload: PaymentLog, x_admin_password: str = Header(default="")):
+    verify_password(x_admin_password)
     cat = payload.category.upper().strip()
     if cat not in {"RENT", "ELECTRIC", "WATER"}:
         raise HTTPException(status_code=400, detail="Category must be RENT, ELECTRIC, or WATER")
@@ -235,6 +291,8 @@ def api_record_payment(payload: PaymentLog, x_telegram_init_data: str = Header(d
 
 
 async def send_tg_message(chat_id: int, text: str) -> None:
+    if not BOT_TOKEN:
+        return
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     async with httpx.AsyncClient(timeout=15) as client:
         await client.post(url, json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"})
@@ -283,7 +341,7 @@ async def telegram_webhook(request: Request):
     uid = (msg.get("from") or {}).get("id")
     text = (msg.get("text") or "").strip()
 
-    if not chat_id or uid not in ADMIN_IDS:
+    if not chat_id or (ADMIN_IDS and uid not in ADMIN_IDS):
         return {"ok": True}
 
     parts = text.split()
@@ -330,14 +388,14 @@ def index():
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Building Manager</title>
+  <title>Nib Building Manager</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     :root { --bg:#0d1021; --card:#171b33; --accent:#6d5dfc; --text:#f8fafc; --muted:#94a3b8; }
     body { margin:0; font-family:system-ui,sans-serif; background:var(--bg); color:var(--text); padding:14px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; position:relative; }
     .menu-btn { background:#242a4d; color:#fff; border:none; border-radius:10px; padding:8px 12px; font-size:18px; cursor:pointer; }
-    .dropdown { display:none; position:absolute; right:0; top:44px; background:#1f2547; border:1px solid #3b4478; border-radius:12px; padding:6px; z-index:20; min-width:170px; }
+    .dropdown { display:none; position:absolute; right:0; top:44px; background:#1f2547; border:1px solid #3b4478; border-radius:12px; padding:6px; z-index:20; min-width:190px; }
     .dropdown button { width:100%; text-align:left; background:none; color:#fff; border:none; padding:10px; border-radius:8px; cursor:pointer; }
     .dropdown button:hover { background:#2c3463; }
     .nav-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:14px; }
@@ -346,24 +404,29 @@ def index():
     .panel.active { display:block; }
     .card { background:#101428; border:1px solid #2b335c; border-radius:12px; padding:12px; margin-bottom:10px; }
     .card.warning, .card.overdue { border-color:#ef4444; background:#2b1118; }
-    input, select, button.submit { width:100%; box-sizing:border-box; padding:10px; margin-top:8px; border-radius:10px; border:1px solid #3b4478; background:#0d1021; color:#fff; }
+    label { display:block; font-size:12px; color:var(--muted); margin-top:8px; }
+    input, select, button.submit, button.mini { width:100%; box-sizing:border-box; padding:10px; margin-top:6px; border-radius:10px; border:1px solid #3b4478; background:#0d1021; color:#fff; }
     button.submit { background:var(--accent); border:none; font-weight:700; cursor:pointer; }
+    button.mini { width:auto; padding:7px 10px; font-size:12px; border:none; cursor:pointer; background:#2563eb; }
     .row2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+    .actions { display:flex; gap:8px; margin-top:8px; }
     .red { color:#fca5a5; font-weight:700; }
     .green { color:#86efac; font-weight:700; }
+    .pill { display:inline-block; padding:3px 8px; border-radius:999px; background:#242a4d; font-size:12px; }
   </style>
 </head>
 <body>
   <div class="topbar">
     <div>
-      <b>Building Manager</b><br/>
-      <small id="adminStatus" style="color:var(--muted)">Loading...</small>
+      <b>Nib Building Manager</b><br/>
+      <span id="roleBadge" class="pill">View Only</span>
     </div>
     <button class="menu-btn" onclick="toggleMenu()">⋮</button>
     <div id="menuBox" class="dropdown">
-      <button onclick="openTab('admin')">🛠️ Admin Panel</button>
+      <button onclick="openAdminPanel()">🛠️ Admin Panel</button>
       <button onclick="openTab('info')">👥 Customers Information</button>
       <button onclick="openTab('pay')">💳 Customer Payment</button>
+      <button id="logoutBtn" style="display:none;color:#fca5a5;" onclick="logoutAdmin()">🔒 Lock Admin</button>
     </div>
   </div>
 
@@ -389,54 +452,149 @@ def index():
         <option value="ELECTRIC">Electric (መብራት)</option>
         <option value="WATER">Water (ውሃ)</option>
       </select>
-      <input name="paid_until" placeholder="Paid Until YYYY-MM-DD" required />
-      <input name="amount_paid" type="number" step="0.01" placeholder="Amount Paid (ETB)" required />
+      <label>Paid Until (YYYY-MM-DD)</label>
+      <input name="paid_until" placeholder="YYYY-MM-DD" required />
+      <label>Amount Paid (ETB)</label>
+      <input name="amount_paid" type="number" step="0.01" placeholder="0.00" required />
       <button class="submit" type="submit">ክፍያ መዝግብ</button>
     </form>
   </div>
 
   <div id="tab-admin" class="panel">
-    <h3>🛠️ Admin Panel — አዲስ ተከራይ መዝግብ</h3>
-    <form id="addForm">
-      <input name="full_name" placeholder="Name" required />
-      <input name="phone" placeholder="Phone" required />
+    <h3 id="adminFormTitle">🛠️ Admin Panel — አዲስ ተከራይ መዝግብ</h3>
+    <form id="tenantForm">
+      <input type="hidden" name="edit_id" id="editId" />
+      <label>Name</label>
+      <input name="full_name" id="fName" required />
+      <label>Phone</label>
+      <input name="phone" id="fPhone" required />
       <div class="row2">
-        <input name="floor" placeholder="Floor" required />
-        <input name="room" placeholder="Room" required />
+        <div><label>Floor</label><input name="floor" id="fFloor" required /></div>
+        <div><label>Room</label><input name="room" id="fRoom" required /></div>
       </div>
       <div class="row2">
-        <input name="area_sqm" type="number" step="0.01" placeholder="Area (m²)" required />
-        <input name="rate_per_sqm" type="number" step="0.01" placeholder="Rate per m²" required />
+        <div><label>Area (m²)</label><input name="area_sqm" id="fArea" type="number" step="0.01" required /></div>
+        <div><label>Rate per m²</label><input name="rate_per_sqm" id="fRate" type="number" step="0.01" required /></div>
       </div>
-      <input name="work_purpose" placeholder="Work / Service" required />
+      <label>Work / Service</label>
+      <input name="work_purpose" id="fWork" required />
       <div class="row2">
-        <input name="contract_start" placeholder="Contract Start YYYY-MM-DD" required />
-        <input name="contract_end" placeholder="Contract End YYYY-MM-DD" required />
+        <div><label>Contract Start</label><input name="contract_start" id="fStart" placeholder="YYYY-MM-DD" required /></div>
+        <div><label>Contract End</label><input name="contract_end" id="fEnd" placeholder="YYYY-MM-DD" required /></div>
       </div>
-      <input name="paid_until" placeholder="Paid Until YYYY-MM-DD" required />
+      <label>Paid Until</label>
+      <input name="paid_until" id="fPaidUntil" placeholder="YYYY-MM-DD" required />
       <div class="row2">
-        <input name="electricity_due" type="number" step="0.01" placeholder="Electric Due" value="0" />
-        <input name="water_due" type="number" step="0.01" placeholder="Water Due" value="0" />
+        <div><label>Electric Due</label><input name="electricity_due" id="fElec" type="number" step="0.01" value="0" /></div>
+        <div><label>Water Due</label><input name="water_due" id="fWater" type="number" step="0.01" value="0" /></div>
       </div>
-      <button class="submit" type="submit">መዝግብ</button>
+      <button class="submit" type="submit" id="saveTenantBtn">መዝግብ</button>
+      <button type="button" class="mini" style="width:100%;margin-top:6px;background:#475569;" onclick="resetTenantForm()">Cancel Edit</button>
     </form>
   </div>
 
   <script>
     const tg = window.Telegram.WebApp;
     tg.ready();
-    const initData = tg.initData || "";
-    const headers = { "Content-Type": "application/json", "X-Telegram-Init-Data": initData };
+    let adminPassword = sessionStorage.getItem("admin_pass") || "";
+    let isAdmin = false;
     let tenantsCache = [];
+
+    function authHeaders() {
+      const h = { "Content-Type": "application/json" };
+      if (adminPassword) h["X-Admin-Password"] = adminPassword;
+      return h;
+    }
+
+    function updateRoleUI() {
+      document.getElementById("roleBadge").textContent = isAdmin ? "Admin Unlocked" : "View Only";
+      document.getElementById("logoutBtn").style.display = isAdmin ? "block" : "none";
+      renderTenants();
+    }
 
     function toggleMenu() {
       const box = document.getElementById("menuBox");
       box.style.display = box.style.display === "block" ? "none" : "block";
     }
+
     function openTab(name) {
       document.getElementById("menuBox").style.display = "none";
       for (const id of ["info", "pay", "admin"]) {
         document.getElementById("tab-" + id).classList.toggle("active", id === name);
+      }
+    }
+
+    async function ensureAdminPassword() {
+      if (isAdmin && adminPassword) return true;
+      const entered = prompt("Admin Password ያስገቡ:");
+      if (!entered) return false;
+      const res = await fetch("/api/auth/verify", {
+        method: "POST",
+        headers: { "X-Admin-Password": entered.trim() }
+      });
+      if (!res.ok) {
+        alert("የተሳሳተ Password ነው!");
+        return false;
+      }
+      adminPassword = entered.trim();
+      sessionStorage.setItem("admin_pass", adminPassword);
+      isAdmin = true;
+      updateRoleUI();
+      return true;
+    }
+
+    async function openAdminPanel() {
+      document.getElementById("menuBox").style.display = "none";
+      const ok = await ensureAdminPassword();
+      if (ok) openTab("admin");
+    }
+
+    function logoutAdmin() {
+      adminPassword = "";
+      isAdmin = false;
+      sessionStorage.removeItem("admin_pass");
+      document.getElementById("menuBox").style.display = "none";
+      updateRoleUI();
+      openTab("info");
+    }
+
+    function resetTenantForm() {
+      document.getElementById("tenantForm").reset();
+      document.getElementById("editId").value = "";
+      document.getElementById("adminFormTitle").textContent = "🛠️ Admin Panel — አዲስ ተከራይ መዝግብ";
+      document.getElementById("saveTenantBtn").textContent = "መዝግብ";
+    }
+
+    async function startEdit(id) {
+      if (!(await ensureAdminPassword())) return;
+      const t = tenantsCache.find(x => x.id === id);
+      if (!t) return;
+      document.getElementById("editId").value = t.id;
+      document.getElementById("fName").value = t.full_name;
+      document.getElementById("fPhone").value = t.phone;
+      document.getElementById("fFloor").value = t.floor;
+      document.getElementById("fRoom").value = t.room;
+      document.getElementById("fArea").value = t.area_sqm;
+      document.getElementById("fRate").value = t.rate_per_sqm;
+      document.getElementById("fWork").value = t.work_purpose;
+      document.getElementById("fStart").value = t.contract_start;
+      document.getElementById("fEnd").value = t.contract_end;
+      document.getElementById("fPaidUntil").value = t.paid_until;
+      document.getElementById("fElec").value = t.electricity_due;
+      document.getElementById("fWater").value = t.water_due;
+      document.getElementById("adminFormTitle").textContent = `✏️ Edit Tenant #${t.id}`;
+      document.getElementById("saveTenantBtn").textContent = "አዘምን (Update)";
+      openTab("admin");
+    }
+
+    async function deleteTenant(id) {
+      if (!(await ensureAdminPassword())) return;
+      if (!confirm(`ተከራይ #${id} ይሰረዝ?`)) return;
+      const res = await fetch(`/api/tenants/${id}`, { method: "DELETE", headers: authHeaders() });
+      if (res.ok) {
+        await loadData();
+      } else {
+        alert("መሰረዝ አልተሳካም።");
       }
     }
 
@@ -454,60 +612,108 @@ def index():
       `;
     }
 
-    async function loadData() {
-      const res = await fetch("/api/tenants", { headers });
-      if (!res.ok) {
-        document.getElementById("adminStatus").textContent = "Telegram ውስጥ ክፈተው (Admin only)";
-        document.getElementById("infoList").innerHTML = "⛔ Admin auth አልተሳካም። በTelegram Mini App ውስጥ ይክፈቱ።";
-        return;
-      }
-      const data = await res.json();
-      tenantsCache = data.tenants || [];
-      document.getElementById("adminStatus").textContent = `Admin • ${tenantsCache.length} tenants`;
-
+    function renderTenants() {
       const sel = document.getElementById("payTenant");
+      const prev = sel.value;
       sel.innerHTML = tenantsCache.map(t => `<option value="${t.id}">${t.full_name} (${t.floor}/${t.room})</option>`).join("");
+      if (prev) sel.value = prev;
       sel.onchange = renderPaySummary;
       renderPaySummary();
 
-      document.getElementById("infoList").innerHTML = tenantsCache.length ? tenantsCache.map(t => {
+      const el = document.getElementById("infoList");
+      if (!tenantsCache.length) {
+        el.innerHTML = "ምንም የተመዘገበ ተከራይ የለም።";
+        return;
+      }
+
+      el.innerHTML = tenantsCache.map(t => {
         const cls = (t.status === "warning" || t.status === "overdue") ? `card ${t.status}` : "card";
         const daysTxt = t.status === "overdue"
           ? `<span class="red">⚠️ ያለፈበት (ከ ${t.overdue_from} ጀምሮ)</span>`
           : (t.status === "warning"
             ? `<span class="red">🔴 ${t.remaining_days} ቀን ቀረው</span>`
             : `<span class="green">${t.remaining_days} ቀን ቀረው</span>`);
+        const adminBtns = isAdmin ? `
+          <div class="actions">
+            <button class="mini" onclick="startEdit(${t.id})">✏️ Edit</button>
+            <button class="mini" style="background:#dc2626;" onclick="deleteTenant(${t.id})">🗑️ Delete</button>
+          </div>
+        ` : "";
         return `
           <div class="${cls}">
-            <b>${t.full_name}</b> • Floor ${t.floor} / Room ${t.room}<br/>
-            Area: ${t.area_sqm} m² | Rate: ${t.rate_per_sqm}/m² | Work: ${t.work_purpose}<br/>
+            <b>#${t.id} ${t.full_name}</b> • 📞 ${t.phone}<br/>
+            Floor: ${t.floor} | Room: ${t.room} | Area: ${t.area_sqm} m² | Rate: ${t.rate_per_sqm}/m²<br/>
+            Work: ${t.work_purpose}<br/>
             Contract: ${t.contract_start} → ${t.contract_end}<br/>
-            ${daysTxt} (Paid until: ${t.paid_until})
+            ${daysTxt} (Paid until: ${t.paid_until})<br/>
+            Rent: ${t.rent_due.toFixed(2)} | Elec: ${t.electricity_due.toFixed(2)} | Water: ${t.water_due.toFixed(2)} | <b>Total: ${t.total_due.toFixed(2)} ETB</b>
+            ${adminBtns}
           </div>
         `;
-      }).join("") : "ምንም ተከራይ የለም።";
+      }).join("");
     }
 
-    document.getElementById("addForm").addEventListener("submit", async (e) => {
+    async function loadData() {
+      const res = await fetch("/api/tenants");
+      const data = await res.json();
+      tenantsCache = data.tenants || [];
+      renderTenants();
+    }
+
+    document.getElementById("tenantForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const payload = Object.fromEntries(new FormData(e.target).entries());
-      payload.area_sqm = parseFloat(payload.area_sqm);
-      payload.rate_per_sqm = parseFloat(payload.rate_per_sqm);
-      payload.electricity_due = parseFloat(payload.electricity_due || 0);
-      payload.water_due = parseFloat(payload.water_due || 0);
-      const res = await fetch("/api/tenants", { method: "POST", headers, body: JSON.stringify(payload) });
-      if (res.ok) { e.target.reset(); await loadData(); openTab("info"); }
+      if (!(await ensureAdminPassword())) return;
+      const editId = document.getElementById("editId").value;
+      const payload = {
+        full_name: document.getElementById("fName").value,
+        phone: document.getElementById("fPhone").value,
+        floor: document.getElementById("fFloor").value,
+        room: document.getElementById("fRoom").value,
+        area_sqm: parseFloat(document.getElementById("fArea").value),
+        rate_per_sqm: parseFloat(document.getElementById("fRate").value),
+        work_purpose: document.getElementById("fWork").value,
+        contract_start: document.getElementById("fStart").value,
+        contract_end: document.getElementById("fEnd").value,
+        paid_until: document.getElementById("fPaidUntil").value,
+        electricity_due: parseFloat(document.getElementById("fElec").value || 0),
+        water_due: parseFloat(document.getElementById("fWater").value || 0),
+      };
+      const url = editId ? `/api/tenants/${editId}` : "/api/tenants";
+      const method = editId ? "PUT" : "POST";
+      const res = await fetch(url, { method, headers: authHeaders(), body: JSON.stringify(payload) });
+      if (res.ok) {
+        resetTenantForm();
+        await loadData();
+        openTab("info");
+      } else {
+        alert("ማስቀመጥ አልተሳካም።");
+      }
     });
 
     document.getElementById("payForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const payload = Object.fromEntries(new FormData(e.target).entries());
-      payload.tenant_id = parseInt(payload.tenant_id, 10);
-      payload.amount_paid = parseFloat(payload.amount_paid);
-      const res = await fetch("/api/payments", { method: "POST", headers, body: JSON.stringify(payload) });
-      if (res.ok) { e.target.reset(); await loadData(); }
+      if (!(await ensureAdminPassword())) return;
+      const fd = new FormData(e.target);
+      const payload = {
+        tenant_id: parseInt(fd.get("tenant_id"), 10),
+        category: fd.get("category"),
+        paid_until: fd.get("paid_until"),
+        amount_paid: parseFloat(fd.get("amount_paid")),
+      };
+      const res = await fetch("/api/payments", { method: "POST", headers: authHeaders(), body: JSON.stringify(payload) });
+      if (res.ok) {
+        e.target.reset();
+        await loadData();
+        alert("ክፍያ ተመዝግቧል።");
+      } else {
+        alert("ክፍያ መመዝገብ አልተሳካም።");
+      }
     });
 
+    if (adminPassword) {
+      fetch("/api/auth/verify", { method: "POST", headers: { "X-Admin-Password": adminPassword } })
+        .then(r => { isAdmin = r.ok; updateRoleUI(); });
+    }
     loadData();
   </script>
 </body>
