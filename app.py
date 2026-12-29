@@ -413,6 +413,27 @@ def index():
     .red { color:#fca5a5; font-weight:700; }
     .green { color:#86efac; font-weight:700; }
     .pill { display:inline-block; padding:3px 8px; border-radius:999px; background:#242a4d; font-size:12px; }
+  .tenant-list { display: flex; flex-direction: column; gap: 6px; }
+  .list-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: #101428;
+    border: 1px solid #2b335c;
+    font-size: 13px;
+  }
+  .list-item.warning, .list-item.overdue {
+    border-color: #ef4444;
+    background: #2b1118;
+  }
+  .list-main { min-width: 0; }
+  .list-title { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .list-sub { color: #94a3b8; font-size: 12px; margin-top: 2px; }
+  .list-right { text-align: right; white-space: nowrap; }
+  .list-actions { display: flex; gap: 6px; margin-top: 6px; justify-content: flex-end; }
   </style>
 </head>
 <body>
