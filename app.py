@@ -314,10 +314,10 @@ async def send_tg_message(chat_id: int, text: str) -> None:
 def format_tenant_status(rows: list[dict], mode: str) -> str:
     if mode == "expiring":
         filtered = [t for t in rows if 0 <= t["remaining_days"] <= 15]
-        header = "🔴 <b>15 ቀን ወይም ከዚያ በታች የቀራቸው</b>\n"
+        header = "🟡 <b>15 ቀን ወይም ከዚያ በታች የቀራቸው</b>\n"
     elif mode == "due":
         filtered = [t for t in rows if t["status"] == "overdue" or t["total_due"] > 0]
-        header = "⚠️ <b>ውዝፍ ክፍያ ያለባቸው</b>\n"
+        header = "🔴 <b>ውዝፍ ክፍያ ያለባቸው</b>\n"
     else:
         filtered = rows
         header = "📋 <b>የሁሉም ተከራዮች ሁኔታ</b>\n"
@@ -328,9 +328,9 @@ def format_tenant_status(rows: list[dict], mode: str) -> str:
     lines = [header]
     for t in filtered:
         if t["status"] == "overdue":
-            badge = f"⚠️ ያለፈበት (ከ {t['overdue_from']} ጀምሮ)"
+            badge = f"🔴 ያለፈበት (ከ {t['overdue_from']} ጀምሮ)"
         elif t["status"] == "warning":
-            badge = f"🔴 {t['remaining_days']} ቀን ቀረው"
+            badge = f"🟡 {t['remaining_days']} ቀን ቀረው"
         else:
             badge = f"🟢 {t['remaining_days']} ቀን ቀረው"
 
@@ -419,12 +419,15 @@ def index():
     table { width:100%; border-collapse:collapse; font-size:12px; min-width:680px; }
     th, td { padding:8px 10px; border-bottom:1px solid #242b4e; text-align:left; }
     th { background:#101428; color:#cbd5e1; font-weight:700; }
-    tr.warning, tr.overdue { background:#35131b; }
+    tr.warning { background:#3b320d; }
+    tr.overdue { background:#3b0d14; }
+    tr.ok { background:#0d2b1d; }
     label { display:block; font-size:12px; color:var(--muted); margin-top:8px; }
     input, select, button.submit, button.mini { width:100%; box-sizing:border-box; padding:9px; margin-top:6px; border-radius:10px; border:1px solid #3b4478; background:#0d1021; color:#fff; }
     button.submit { background:var(--accent); border:none; font-weight:700; cursor:pointer; }
     button.mini { width:auto; padding:5px 8px; font-size:11px; border:none; cursor:pointer; background:#2563eb; display:inline-block; margin-top:0; }
     .row2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+    .yellow { color:#fde047; font-weight:700; }
     .red { color:#fca5a5; font-weight:700; }
     .green { color:#86efac; font-weight:700; }
     .pill { display:inline-block; padding:3px 8px; border-radius:999px; background:#242a4d; font-size:12px; }
@@ -656,6 +659,12 @@ def index():
       await loadData();
     }
 
+    function statusRowClass(t) {
+      if (t.status === "overdue") return "overdue";
+      if (t.status === "warning") return "warning";
+      return "ok";
+    }
+
     function renderAllTables() {
       const sel = document.getElementById("payTenant");
       const prev = sel.value;
@@ -672,12 +681,12 @@ def index():
       }
 
       infoBody.innerHTML = tenantsCache.map(t => {
-        const cls = (t.status === "warning" || t.status === "overdue") ? t.status : "";
+        const cls = statusRowClass(t);
         const statusText = t.status === "overdue"
-          ? `<span class="red">⚠️ ከ ${t.overdue_from}</span>`
+          ? `<span class="red">🔴 ከ ${t.overdue_from}</span>`
           : (t.status === "warning"
-            ? `<span class="red">🔴 ${t.remaining_days}d (${t.paid_until})</span>`
-            : `<span class="green">${t.remaining_days}d (${t.paid_until})</span>`);
+            ? `<span class="yellow">🟡 ${t.remaining_days}d (${t.paid_until})</span>`
+            : `<span class="green">🟢 ${t.remaining_days}d (${t.paid_until})</span>`);
         const actions = isAdmin
           ? `<button class="mini" onclick="startEdit(${t.id})">Edit</button> <button class="mini" style="background:#dc2626;" onclick="deleteTenant(${t.id})">Del</button>`
           : `<span style="color:#64748b;">Lock</span>`;
@@ -696,7 +705,7 @@ def index():
       }).join("");
 
       payBody.innerHTML = tenantsCache.map(t => {
-        const cls = (t.status === "warning" || t.status === "overdue") ? t.status : "";
+        const cls = statusRowClass(t);
         return `
           <tr class="${cls}">
             <td><b>${t.full_name}</b></td>
